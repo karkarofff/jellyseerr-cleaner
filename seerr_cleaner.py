@@ -261,11 +261,28 @@ def fetch_details(mtype, tmdb_id):
             "year": "", "poster": None}
 
 
-def run_scan():
+def run_scan(progress=None):
+    """Scanne les sources. `progress(key, state, info)` est appele a chaque
+    etape si fourni (affichage de la progression dans le navigateur)."""
+    def rep(key, state, info=""):
+        if progress:
+            progress(key, state, info)
+
+    rep("radarr", "running")
     radarr = fetch_arr(CONFIG["radarr"], "/api/v3/movie", "tmdbId", "Radarr")
+    rep("radarr", "done", f"{len(radarr)} films")
+
+    rep("sonarr", "running")
     sonarr = fetch_arr(CONFIG["sonarr"], "/api/v3/series", "tvdbId", "Sonarr")
+    rep("sonarr", "done", f"{len(sonarr)} series")
+
+    rep("jellyfin", "running")
     jf_tmdb, jf_tvdb, jf_count = fetch_jellyfin()
+    rep("jellyfin", "done", f"{jf_count} elements")
+
+    rep("seerr", "running")
     media = fetch_seerr_media()
+    rep("seerr", "done", f"{len(media)} medias")
 
     ghosts, kept = [], 0
     for m in media:
@@ -292,10 +309,12 @@ def run_scan():
         ghosts.append({"id": m.get("id"), "type": mtype, "tmdbId": tmdb,
                        "tvdbId": tvdb, "status": STATUS.get(status, str(status))})
 
+    rep("details", "running", f"{len(ghosts)} fiches a recuperer")
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         details = list(ex.map(lambda g: fetch_details(g["type"], g["tmdbId"]), ghosts))
     for g, d in zip(ghosts, details):
         g.update(d)
+    rep("details", "done", f"{len(ghosts)} fantome(s)")
 
     return {
         "stats": {
@@ -306,6 +325,72 @@ def run_scan():
         },
         "ghosts": ghosts,
     }
+
+
+# ---------------------------------------------------------------------
+#  ETAT DU SCAN (progression affichee en direct dans le navigateur)
+# ---------------------------------------------------------------------
+
+SCAN_LOCK = threading.Lock()
+SCAN_STATE = {"running": False, "steps": [], "result": None, "error": None}
+
+_SCAN_STEPS = [("radarr", "Radarr"), ("sonarr", "Sonarr"),
+               ("jellyfin", "Jellyfin"), ("seerr", "Seerr"),
+               ("details", "Fiches TMDB")]
+
+
+def _scan_step(key, state, info=""):
+    with SCAN_LOCK:
+        for s in SCAN_STATE["steps"]:
+            if s["key"] == key:
+                s["state"] = state
+                if info:
+                    s["info"] = info
+                break
+
+
+def start_scan():
+    """Lance le scan dans un thread. Renvoie False si un scan tourne deja."""
+    with SCAN_LOCK:
+        if SCAN_STATE["running"]:
+            return False
+        SCAN_STATE["running"] = True
+        SCAN_STATE["result"] = None
+        SCAN_STATE["error"] = None
+        SCAN_STATE["steps"] = [{"key": k, "label": lbl,
+                                "state": "pending", "info": ""}
+                               for k, lbl in _SCAN_STEPS]
+    threading.Thread(target=_scan_worker, daemon=True).start()
+    return True
+
+
+def _scan_worker():
+    print("  Scan en cours...")
+    try:
+        res = run_scan(progress=_scan_step)
+        s = res["stats"]
+        print(f"  Radarr {s['radarr']} - Sonarr {s['sonarr']} - "
+              f"Jellyfin {s['jellyfin']} - Seerr {s['seerr']} "
+              f"=> {s['ghosts']} fantomes")
+        with SCAN_LOCK:
+            SCAN_STATE["result"] = res
+    except ScanError as e:
+        print(f"  ERREUR : {e}")
+        with SCAN_LOCK:
+            for st in SCAN_STATE["steps"]:
+                if st["state"] == "running":
+                    st["state"] = "error"
+            SCAN_STATE["error"] = str(e)
+    except Exception as e:
+        print(f"  ERREUR inattendue : {e}")
+        with SCAN_LOCK:
+            for st in SCAN_STATE["steps"]:
+                if st["state"] == "running":
+                    st["state"] = "error"
+            SCAN_STATE["error"] = f"Erreur inattendue : {e}"
+    finally:
+        with SCAN_LOCK:
+            SCAN_STATE["running"] = False
 
 
 def write_backup(entries):
@@ -612,7 +697,8 @@ MAIN_PAGE = r"""<!DOCTYPE html>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%234f8cff'/><g stroke='%23fff' stroke-width='2' stroke-linecap='round' fill='none'><path d='M21 7 L13 15'/><path d='M13 15 L10 18 L14 22 L17 19 Z' fill='%23fff' stroke='none'/><path d='M10 22 L8 26 M13 23 L12 27 M16 23 L16 27'/></g></svg>">
 <style>
   :root { --bg:#12151c; --card:#1b1f2a; --line:#2a3040; --txt:#e6e9f0;
-          --dim:#8b93a7; --acc:#4f8cff; --dang:#e5484d; --warn:#e8a33d; }
+          --dim:#8b93a7; --acc:#4f8cff; --dang:#e5484d; --warn:#e8a33d;
+          --ok:#3fb950; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--txt);
          font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif; }
@@ -628,15 +714,16 @@ MAIN_PAGE = r"""<!DOCTYPE html>
            font-family:inherit; }
   button:hover { border-color:var(--acc); }
   button.danger { background:var(--dang); border-color:var(--dang); color:#fff;
-                  font-weight:600; margin-left:auto; }
+                  font-weight:600; }
   button.danger:disabled { opacity:.35; cursor:not-allowed; }
-  #reconf { font-size:12.5px; color:var(--dim); padding:6px 10px; }
+  #reconf { font-size:12.5px; color:var(--dim); padding:6px 10px;
+            margin-left:auto; }
   input[type=search], select { background:var(--card); border:1px solid var(--line);
       color:var(--txt); padding:8px 12px; border-radius:8px; font-size:14px;
       font-family:inherit; }
   input[type=search] { min-width:200px; }
   .count { color:var(--dim); font-size:13px; }
-  main { padding:24px; }
+  main { padding:24px 24px 110px; }
   .grid { display:grid; gap:16px;
           grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); }
   .card { background:var(--card); border:1px solid var(--line); border-radius:10px;
@@ -709,6 +796,81 @@ MAIN_PAGE = r"""<!DOCTYPE html>
   .drow .re:disabled { opacity:.5; cursor:default; }
   .re-note { background:#1d2733; border:1px solid #2f4356; color:#9cc0e0;
              font-size:12.5px; padding:10px 13px; border-radius:8px; margin-bottom:16px; }
+  /* toggle grille / liste */
+  .vt { display:flex; border:1px solid var(--line); border-radius:8px;
+        overflow:hidden; }
+  .vt button { border:none; border-radius:0; padding:8px 12px; background:none;
+               color:var(--dim); font-size:15px; line-height:1; }
+  .vt button.on { background:var(--card); color:var(--txt); }
+  /* vue liste */
+  .rows { display:flex; flex-direction:column; background:var(--card);
+          border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .row { display:flex; align-items:center; gap:12px; padding:9px 14px;
+         cursor:pointer; border-bottom:1px solid var(--line); }
+  .row:last-child { border-bottom:none; }
+  .row:hover { background:#212636; }
+  .row.sel { background:rgba(229,72,77,.1); }
+  .row .chk { width:20px; height:20px; border-radius:6px; background:rgba(0,0,0,.4);
+              border:1px solid var(--line); display:flex; align-items:center;
+              justify-content:center; font-size:12px; color:transparent;
+              flex-shrink:0; }
+  .row.sel .chk { background:var(--dang); border-color:var(--dang); color:#fff; }
+  .row .rt { flex:1; min-width:0; font-size:14px; font-weight:600;
+             white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .row .rm2 { color:var(--dim); font-size:12.5px; white-space:nowrap; }
+  .row .badge, .ghead .badge, .mrow .badge { margin-top:0; }
+  /* groupes par statut */
+  section { margin-bottom:8px; }
+  .ghead { display:flex; align-items:center; gap:10px; padding:8px 4px 10px;
+           cursor:pointer; user-select:none; }
+  .ghead .ar { color:var(--dim); font-size:11px; width:14px; }
+  .ghead .gc { color:var(--dim); font-size:13px; }
+  .ghead .gall { background:none; border:none; color:var(--acc);
+                 font-size:12.5px; padding:2px 6px; cursor:pointer; }
+  .ghead .gall:hover { text-decoration:underline; border:none; }
+  .gnote { color:var(--dim); font-size:12px; }
+  /* progression du scan */
+  .prog { max-width:440px; margin:50px auto 0; background:var(--card);
+          border:1px solid var(--line); border-radius:12px; padding:18px 22px; }
+  .pstep { display:flex; align-items:center; gap:10px; padding:7px 0;
+           font-size:14px; }
+  .pstep.pending { color:var(--dim); }
+  .pstep.error { color:#f0a0a4; }
+  .pstep .ic { width:18px; text-align:center; flex-shrink:0; }
+  .pstep.done .ic { color:var(--ok); }
+  .pstep .info { margin-left:auto; color:var(--dim); font-size:12.5px; }
+  .spin { width:13px; height:13px; border:2px solid var(--line);
+          border-top-color:var(--acc); border-radius:50%; display:inline-block;
+          animation:sp .8s linear infinite; }
+  @keyframes sp { to { transform:rotate(360deg); } }
+  /* barre de selection (bas d'ecran) */
+  .selbar { position:fixed; left:0; right:0; bottom:0; z-index:40;
+            background:rgba(18,21,28,.97); backdrop-filter:blur(8px);
+            border-top:1px solid var(--line); padding:12px 24px;
+            display:flex; align-items:center; gap:12px;
+            transform:translateY(110%); transition:transform .18s; }
+  .selbar.on { transform:none; }
+  .selbar .sc { font-weight:600; font-size:14.5px; }
+  .selbar .danger { margin-left:auto; }
+  /* toasts */
+  #toasts { position:fixed; right:18px; bottom:86px; z-index:70; display:flex;
+            flex-direction:column; gap:8px; align-items:flex-end; }
+  .toast { background:#132a1a; border:1px solid #2a5a38; color:#8fd9a0;
+           padding:10px 16px; border-radius:9px; font-size:13.5px;
+           box-shadow:0 4px 14px rgba(0,0,0,.4); max-width:380px;
+           animation:tin .18s; }
+  .toast.ko { background:#2a1517; border-color:#7a2a2e; color:#f0a0a4; }
+  @keyframes tin { from { opacity:0; transform:translateY(8px); } }
+  /* modale de confirmation */
+  .mwarn { background:#3a2416; border:1px solid #7a4a1e; color:#f0c088;
+           padding:10px 14px; border-radius:8px; font-size:13.5px;
+           margin-bottom:14px; }
+  .mlist { max-height:320px; overflow-y:auto; margin-bottom:18px; }
+  .mrow { display:flex; align-items:center; gap:10px; padding:7px 0;
+          border-top:1px solid var(--line); font-size:13.5px; }
+  .mrow .mt { flex:1; min-width:0; white-space:nowrap; overflow:hidden;
+              text-overflow:ellipsis; }
+  .mact { display:flex; gap:10px; justify-content:flex-end; }
 </style></head><body>
 <header>
   <h1>Seerr Cleaner</h1>
@@ -723,33 +885,56 @@ MAIN_PAGE = r"""<!DOCTYPE html>
       <option value="movie">Films</option><option value="tv">Series</option></select>
     <select id="fs"><option value="">Tous les statuts</option></select>
     <select id="sort"><option value="title">Tri : titre</option>
-      <option value="status">Tri : statut</option>
       <option value="year">Tri : annee</option>
       <option value="type">Tri : type</option></select>
+    <div class="vt">
+      <button id="v_grid" title="Vue posters">&#9638;</button>
+      <button id="v_list" title="Vue liste">&#9776;</button>
+    </div>
     <button id="all">Tout cocher</button>
-    <button id="none">Tout decocher</button>
-    <button id="reconf" onclick="location.href='/config'">Reconfigurer</button>
     <span class="count" id="count"></span>
-    <button class="danger" id="go" disabled>Supprimer la selection</button>
+    <button id="reconf" onclick="location.href='/config'">Reconfigurer</button>
   </div>
 </header>
 <main>
   <div id="view_clean">
     <div id="warn"></div>
-    <div id="out" class="msg">Interrogation de Radarr, Sonarr, Jellyfin et Seerr...</div>
+    <div id="out" class="msg">Connexion au serveur...</div>
   </div>
   <div id="view_hist" style="display:none">
     <div id="hist_out" class="msg">Chargement de l'historique...</div>
   </div>
 </main>
+<div class="selbar" id="selbar">
+  <span class="sc" id="selcount"></span>
+  <button id="none">Tout decocher</button>
+  <button class="danger" id="go">Supprimer</button>
+</div>
+<div id="toasts"></div>
 <div id="modal_root"></div>
 <script>
-let DATA = [], SEL = new Set();
+let DATA = [], SEL = new Set(), READY = false;
+let VIEW = 'grid';
+try { VIEW = localStorage.getItem('sc_view') || 'grid'; } catch (e) {}
+const COLLAPSED = new Set();
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g,
   c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const KNOWN = ['DELETED','PROCESSING','AVAILABLE','PARTIALLY_AVAILABLE'];
 const cls = s => 'b-' + (KNOWN.includes(s) ? s : 'other');
 
+/* ---- Toasts ---- */
+function toast(msg, ok = true) {
+  const t = document.createElement('div');
+  t.className = 'toast' + (ok ? '' : ' ko');
+  t.textContent = msg;
+  document.getElementById('toasts').appendChild(t);
+  setTimeout(() => {
+    t.style.transition = 'opacity .3s'; t.style.opacity = '0';
+    setTimeout(() => t.remove(), 300);
+  }, ok ? 4500 : 8000);
+}
+
+/* ---- Filtres / tri ---- */
 function visible() {
   const q = document.getElementById('q').value.toLowerCase();
   const t = document.getElementById('ft').value;
@@ -758,23 +943,15 @@ function visible() {
   let list = DATA.filter(o => (!t || o.type === t) && (!st || o.status === st) &&
     (!q || o.title.toLowerCase().includes(q)));
   const byTitle = (a,b) => a.title.localeCompare(b.title, 'fr');
-  if (sort === 'title')  list.sort(byTitle);
-  if (sort === 'type')   list.sort((a,b) => a.type.localeCompare(b.type) || byTitle(a,b));
-  if (sort === 'status') list.sort((a,b) => a.status.localeCompare(b.status) || byTitle(a,b));
-  if (sort === 'year')   list.sort((a,b) => (b.year||'0').localeCompare(a.year||'0') || byTitle(a,b));
+  if (sort === 'title') list.sort(byTitle);
+  if (sort === 'type')  list.sort((a,b) => a.type.localeCompare(b.type) || byTitle(a,b));
+  if (sort === 'year')  list.sort((a,b) => (b.year||'0').localeCompare(a.year||'0') || byTitle(a,b));
   return list;
 }
-function render() {
-  const list = visible(), out = document.getElementById('out');
-  document.getElementById('count').textContent =
-    list.length === DATA.length ? `${DATA.length} affiche(s)` : `${list.length} / ${DATA.length} affiche(s)`;
-  if (!list.length) {
-    out.className = 'msg';
-    out.textContent = DATA.length ? 'Aucun resultat pour ce filtre.' : 'Aucun media fantome. Ton Seerr est propre.';
-    sync(); return;
-  }
-  out.className = 'grid';
-  out.innerHTML = list.map(o => `
+
+/* ---- Rendu (groupes par statut, vue grille ou liste) ---- */
+function cardHTML(o) {
+  return `
     <div class="card ${SEL.has(o.id)?'sel':''}" data-id="${o.id}">
       <div class="tick">&#10003;</div>
       ${o.poster ? `<img class="poster" loading="lazy" src="${esc(o.poster)}" alt="">`
@@ -782,61 +959,169 @@ function render() {
       <div class="meta"><div class="t">${esc(o.title)}</div>
         <div class="s">${o.type==='tv'?'Serie':'Film'}${o.year?' &middot; '+o.year:''}</div>
         <span class="badge ${cls(o.status)}">${esc(o.status)}</span></div>
-    </div>`).join('');
-  out.querySelectorAll('.card').forEach(c => c.onclick = () => {
+    </div>`;
+}
+function rowHTML(o) {
+  return `
+    <div class="row ${SEL.has(o.id)?'sel':''}" data-id="${o.id}">
+      <span class="chk">&#10003;</span>
+      <span class="rt">${esc(o.title)}</span>
+      <span class="rm2">${o.type==='tv'?'Serie':'Film'}${o.year?' &middot; '+o.year:''}</span>
+      <span class="badge ${cls(o.status)}">${esc(o.status)}</span>
+    </div>`;
+}
+
+function render() {
+  const list = visible(), out = document.getElementById('out');
+  document.getElementById('count').textContent =
+    list.length === DATA.length ? `${DATA.length} affiche(s)`
+                                : `${list.length} / ${DATA.length} affiche(s)`;
+  if (!list.length) {
+    out.className = 'msg';
+    out.textContent = DATA.length ? 'Aucun resultat pour ce filtre.'
+                                  : 'Aucun media fantome. Ton Seerr est propre.';
+    syncSel(); return;
+  }
+  const groups = {};
+  list.forEach(o => (groups[o.status] = groups[o.status] || []).push(o));
+  const order = Object.keys(groups).sort((a,b) => {
+    if (a === 'DELETED') return -1;
+    if (b === 'DELETED') return 1;
+    return groups[b].length - groups[a].length || a.localeCompare(b);
+  });
+  out.className = '';
+  out.innerHTML = order.map(st => {
+    const items = groups[st], open = !COLLAPSED.has(st);
+    const body = !open ? '' : (VIEW === 'grid'
+      ? `<div class="grid">${items.map(cardHTML).join('')}</div>`
+      : `<div class="rows">${items.map(rowHTML).join('')}</div>`);
+    return `<section>
+      <div class="ghead" data-g="${esc(st)}">
+        <span class="ar">${open ? '&#9660;' : '&#9654;'}</span>
+        <span class="badge ${cls(st)}">${esc(st)}</span>
+        <span class="gc">${items.length} entree(s)</span>
+        <button class="gall" data-g="${esc(st)}">tout cocher</button>
+        ${st === 'DELETED' ? '<span class="gnote">deja marques supprimes cote Seerr : cas sans risque</span>' : ''}
+      </div>${body}</section>`;
+  }).join('');
+  out.querySelectorAll('.card, .row').forEach(c => c.onclick = () => {
     const id = +c.dataset.id;
     SEL.has(id) ? SEL.delete(id) : SEL.add(id);
-    c.classList.toggle('sel'); sync();
+    c.classList.toggle('sel'); syncSel();
   });
-  sync();
+  out.querySelectorAll('.ghead').forEach(h => h.onclick = e => {
+    if (e.target.classList.contains('gall')) return;
+    const g = h.dataset.g;
+    COLLAPSED.has(g) ? COLLAPSED.delete(g) : COLLAPSED.add(g);
+    render();
+  });
+  out.querySelectorAll('.gall').forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    (groups[b.dataset.g] || []).forEach(o => SEL.add(o.id));
+    render();
+  });
+  syncSel();
 }
-function sync() {
-  const btn = document.getElementById('go');
-  btn.disabled = !SEL.size;
-  btn.textContent = SEL.size ? `Supprimer ${SEL.size} entree(s)` : 'Supprimer la selection';
+
+/* ---- Barre de selection en bas ---- */
+function syncSel() {
+  const n = SEL.size;
+  document.getElementById('selbar').classList.toggle('on', n > 0);
+  document.getElementById('selcount').textContent = `${n} selectionne(s)`;
+  document.getElementById('go').textContent = `Supprimer ${n} entree(s)`;
 }
+
+/* ---- Vue grille / liste ---- */
+function setView(v) {
+  VIEW = v;
+  try { localStorage.setItem('sc_view', v); } catch (e) {}
+  document.getElementById('v_grid').classList.toggle('on', v === 'grid');
+  document.getElementById('v_list').classList.toggle('on', v === 'list');
+  if (READY) render();
+}
+document.getElementById('v_grid').onclick = () => setView('grid');
+document.getElementById('v_list').onclick = () => setView('list');
+setView(VIEW);
+
 ['q','ft','fs','sort'].forEach(id =>
   document.getElementById(id).addEventListener(id==='q'?'input':'change', render));
 document.getElementById('all').onclick = () => { visible().forEach(o => SEL.add(o.id)); render(); };
 document.getElementById('none').onclick = () => { SEL.clear(); render(); };
-document.getElementById('go').onclick = async () => {
-  const picked = [...SEL].map(i => DATA.find(o => o.id === i));
-  const risky = picked.filter(o => o.status !== 'DELETED');
-  let msg = `Effacer ${picked.length} entree(s) de Seerr ?\n\n` +
-    picked.slice(0,12).map(o => `- ${o.title} [${o.status}]`).join('\n') +
-    (picked.length > 12 ? `\n... et ${picked.length-12} autres` : '');
-  if (risky.length)
-    msg += `\n\n/!\\ ${risky.length} entree(s) ne sont PAS en statut DELETED.\nVerifie que c'est voulu.`;
-  msg += `\n\nLes fichiers video et Radarr/Sonarr/Jellyfin ne sont PAS touches.\nUn backup JSON sera ecrit.`;
-  if (!confirm(msg)) return;
-  const btn = document.getElementById('go');
-  btn.disabled = true; btn.textContent = 'Suppression...';
-  const r = await fetch('/api/delete', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({entries: picked})
-  }).then(r => r.json());
-  const ok = r.results.filter(x => x.ok).length;
-  alert(`${ok} entree(s) nettoyee(s).` + (ok < picked.length ? ` ${picked.length-ok} echec(s).` : '') + `\n\nBackup : ${r.backup}`);
-  DATA = DATA.filter(o => !r.results.some(x => x.ok && x.id === o.id));
-  SEL.clear();
-  document.getElementById('stats').innerHTML = `<b>${DATA.length}</b> fantome(s) restant(s)`;
-  render();
+
+/* ---- Modale de confirmation + suppression ---- */
+document.getElementById('go').onclick = () => {
+  if (!SEL.size) return;
+  openConfirm([...SEL].map(i => DATA.find(o => o.id === i)).filter(Boolean));
 };
-fetch('/api/scan').then(r => r.json()).then(d => {
-  if (d.error) {
-    document.getElementById('stats').textContent = 'Echec du scan';
-    document.getElementById('out').className = '';
-    document.getElementById('out').innerHTML = '<div class="err">' + esc(d.error) +
-      '\n\nSi c\'est un probleme de configuration, clique sur Reconfigurer.</div>';
-    document.getElementById('bar').style.display = 'flex';
-    return;
-  }
+
+function openConfirm(picked) {
+  const risky = picked.filter(o => o.status !== 'DELETED');
+  document.getElementById('modal_root').innerHTML = `
+    <div class="overlay" onclick="if(event.target===this)closeModal()">
+      <div class="modal" style="max-width:560px">
+        <div class="mh"><h2>Supprimer ${picked.length} entree(s) de Seerr ?</h2>
+          <button class="x" onclick="closeModal()">&times;</button></div>
+        <div class="msub">Les fichiers video et Radarr / Sonarr / Jellyfin ne sont
+          pas touches. Un backup JSON est ecrit avant (onglet Historique).</div>
+        ${risky.length ? `<div class="mwarn">/!\\ ${risky.length} entree(s) ne sont
+          pas en statut DELETED. Verifie que c'est voulu.</div>` : ''}
+        <div class="mlist">${picked.map(o => `
+          <div class="mrow"><span class="mt">${esc(o.title)}</span>
+            <span class="rm2">${o.type==='tv'?'Serie':'Film'}${o.year?' &middot; '+o.year:''}</span>
+            <span class="badge ${cls(o.status)}">${esc(o.status)}</span></div>`).join('')}
+        </div>
+        <div class="mact">
+          <button onclick="closeModal()">Annuler</button>
+          <button class="danger" id="mgo">Supprimer</button>
+        </div>
+      </div>
+    </div>`;
+  document.getElementById('mgo').onclick = async () => {
+    const btn = document.getElementById('mgo');
+    btn.disabled = true; btn.textContent = 'Suppression...';
+    let r;
+    try {
+      r = await fetch('/api/delete', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({entries: picked})
+      }).then(r => r.json());
+    } catch (e) {
+      closeModal(); toast('Erreur reseau pendant la suppression', false); return;
+    }
+    closeModal();
+    const ok = r.results.filter(x => x.ok).length;
+    const ko = r.results.length - ok;
+    if (ok) toast(`${ok} entree(s) nettoyee(s), backup ecrit`);
+    if (ko) toast(`${ko} suppression(s) en echec`, false);
+    DATA = DATA.filter(o => !r.results.some(x => x.ok && x.id === o.id));
+    SEL.clear();
+    HIST_LOADED = false;
+    document.getElementById('stats').innerHTML =
+      `<b>${DATA.length}</b> fantome(s) restant(s)`;
+    render();
+  };
+}
+
+/* ---- Scan avec progression ---- */
+const STEP_ICON = {pending:'&middot;', running:'<span class="spin"></span>',
+                   done:'&#10003;', error:'&#10007;'};
+function progHTML(steps) {
+  return `<div class="prog">` + steps.map(s => `
+    <div class="pstep ${s.state}">
+      <span class="ic">${STEP_ICON[s.state] || ''}</span>
+      <span>${esc(s.label)}</span>
+      <span class="info">${esc(s.info || (s.state === 'running' ? 'en cours...' : ''))}</span>
+    </div>`).join('') + `</div>`;
+}
+
+function initData(d) {
+  READY = true;
   DATA = d.ghosts; const s = d.stats;
   const ri = s.radarr_instances > 1 ? ` (${s.radarr_instances} inst.)` : '';
   const si = s.sonarr_instances > 1 ? ` (${s.sonarr_instances} inst.)` : '';
   document.getElementById('stats').innerHTML =
     `Radarr <b>${s.radarr}</b>${ri} &middot; Sonarr <b>${s.sonarr}</b>${si} &middot; ` +
-    `Jellyfin <b>${s.jellyfin}</b> &middot; Seerr <b>${s.seerr}</b> &mdash; ` +
+    `Jellyfin <b>${s.jellyfin}</b> &middot; Seerr <b>${s.seerr}</b> &rarr; ` +
     `<b>${s.ghosts}</b> fantome(s), ${s.kept} conserve(s)`;
   document.getElementById('bar').style.display = 'flex';
   const counts = {};
@@ -850,8 +1135,34 @@ fetch('/api/scan').then(r => r.json()).then(d => {
     document.getElementById('warn').innerHTML =
       `<div class="warn">/!\\ ${Math.round(s.ghosts/s.seerr*100)}% de ta base est proposee ` +
       `a la suppression. Si tu as des instances Radarr/Sonarr 4K, verifie qu'elles sont ` +
-      `declarees (bouton Reconfigurer) &mdash; sinon leur contenu apparait a tort comme fantome.</div>`;
+      `declarees (bouton Reconfigurer), sinon leur contenu apparait a tort comme fantome.</div>`;
   render();
+}
+
+function pollScan() {
+  fetch('/api/scan/status').then(r => r.json()).then(d => {
+    if (d.error) {
+      document.getElementById('stats').textContent = 'Echec du scan';
+      const out = document.getElementById('out');
+      out.className = '';
+      out.innerHTML = (d.steps && d.steps.length ? progHTML(d.steps) : '') +
+        '<div class="err" style="margin-top:16px">' + esc(d.error) +
+        '\n\nSi c\'est un probleme de configuration, clique sur Reconfigurer.</div>';
+      document.getElementById('bar').style.display = 'flex';
+      return;
+    }
+    if (d.result) { initData(d.result); return; }
+    if (d.steps && d.steps.length) {
+      const out = document.getElementById('out');
+      out.className = '';
+      out.innerHTML = progHTML(d.steps);
+    }
+    setTimeout(pollScan, 700);
+  }).catch(() => setTimeout(pollScan, 1500));
+}
+fetch('/api/scan/start').then(() => pollScan()).catch(() => {
+  document.getElementById('out').textContent =
+    'Impossible de contacter le serveur local. Relance le script.';
 });
 
 /* ---- Onglets ---- */
@@ -862,7 +1173,8 @@ function showTab(name) {
   document.getElementById('tab_hist').classList.toggle('active', !clean);
   document.getElementById('view_clean').style.display = clean ? '' : 'none';
   document.getElementById('view_hist').style.display = clean ? 'none' : '';
-  document.getElementById('bar').style.display = clean ? 'flex' : 'none';
+  document.getElementById('bar').style.display = (clean && READY) ? 'flex' : 'none';
+  document.getElementById('selbar').classList.toggle('on', clean && SEL.size > 0);
   if (!clean && !HIST_LOADED) { HIST_LOADED = true; loadHistory(); }
 }
 
@@ -981,18 +1293,19 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/config":
             page = CONFIG_PAGE.replace("__CONFIG_JSON__", json.dumps(CONFIG or {}))
             self._send(200, page.encode(), "text/html; charset=utf-8")
-        elif self.path == "/api/scan":
-            print("  Scan en cours...")
-            try:
-                data = run_scan()
-                s = data["stats"]
-                print(f"  Radarr {s['radarr']} - Sonarr {s['sonarr']} - "
-                      f"Jellyfin {s['jellyfin']} - Seerr {s['seerr']} "
-                      f"=> {s['ghosts']} fantomes")
-            except ScanError as e:
-                print(f"  ERREUR : {e}")
-                data = {"error": str(e)}
-            self._send(200, json.dumps(data).encode(), "application/json")
+        elif self.path == "/api/scan/start":
+            self._send(200, json.dumps({"ok": True,
+                                        "started": start_scan()}).encode(),
+                       "application/json")
+        elif self.path == "/api/scan/status":
+            with SCAN_LOCK:
+                body = json.dumps({
+                    "running": SCAN_STATE["running"],
+                    "steps": SCAN_STATE["steps"],
+                    "error": SCAN_STATE["error"],
+                    "result": SCAN_STATE["result"],
+                })
+            self._send(200, body.encode(), "application/json")
         elif self.path == "/api/backups":
             self._send(200, json.dumps({"backups": list_backups()}).encode(),
                        "application/json")
